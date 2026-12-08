@@ -1,0 +1,575 @@
+"""The LoopMax worker: SGLang's speculative-decoding request lifecycle around the two runtimes.
+
+With `--max-running-requests 1` the worker binds private graphs to the one running request and
+drives its window on the device (runtime.solo). Otherwise every scheduler step is one round over
+all running requests (runtime.rounds). Admission, streaming, stop handling and KV release stay
+SGLang's; the hooks below adapt the few places that assume a fixed number of tokens per step.
+"""
+
+from collections import Counter
+from copy import copy
+from dataclasses import dataclass
+from functools import partial
+import json
+import logging
+import os
+from pathlib import Path
+
+import torch
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+
+from .options import ALGORITHM
+from .runtime import BLOCK_WIDTH
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class WindowInput:
+    """Only the next verified anchor crosses SGLang's relay between two steps."""
+
+    bonus_tokens: torch.Tensor
+    future_indices: torch.Tensor | None = None
+    topk_p: torch.Tensor | None = None
+    topk_index: torch.Tensor | None = None
+    hidden_states: torch.Tensor | None = None
+    dsa_topk_indices: torch.Tensor | None = None
+    future_dsa_topk_indices_available: bool = False
+
+    def filter_batch(self, new_indices, new_indices_cpu=None):
+        self.bonus_tokens = self.bonus_tokens[new_indices]
+        if self.future_indices is not None:
+            self.future_indices = self.future_indices[new_indices]
+
+    def merge_batch(self, other):
+        if (self.future_indices is None) != (other.future_indices is None):
+            if self.bonus_tokens.numel() and other.bonus_tokens.numel():
+                raise ValueError("Cannot merge materialized and staged LOOPMAX anchors")
+        self.bonus_tokens = torch.cat((self.bonus_tokens, other.bonus_tokens))
+        if self.future_indices is None:
+            self.future_indices = other.future_indices
+        elif other.future_indices is not None:
+            self.future_indices = torch.cat((self.future_indices, other.future_indices))
+
+
+# ---- request state
+
+def _request_stops(req):
+    if req.sampling_params.ignore_eos:
+        return frozenset()
+    stops = set(req.sampling_params.stop_token_ids or ())
+    stops.update(req.eos_token_ids or ())
+    stops.update(req.tokenizer.additional_stop_token_ids or ())
+    if req.tokenizer.eos_token_id is not None:
+        stops.add(req.tokenizer.eos_token_id)
+    return frozenset(stops)
+
+
+def _block_probe(req):
+    """Whether one stop check on a whole window implies the check on every shorter token prefix."""
+    params = req.sampling_params
+    if params.stop_regex_strs:
+        # A regex can stop matching when further tokens are appended (e.g. '$').
+        return False
+    if not params.stop_strs:
+        return True
+    if not all(stop and stop.isascii() for stop in params.stop_strs):
+        return False
+
+    from tokenizers import Tokenizer, decoders
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+    from transformers.tokenization_utils_tokenizers import TokenizersBackend
+
+    tokenizer = req.tokenizer
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    # ByteLevel joins the bytes of all tokens before UTF-8 decoding. Other window boundaries can
+    # repair partial multibyte characters, but never erase an ASCII match of a per-token window.
+    return (type(backend) is Tokenizer and type(backend.decoder) is decoders.ByteLevel
+            and not tokenizer.clean_up_tokenization_spaces
+            and getattr(tokenizer.decode, "__func__", None) is PreTrainedTokenizerBase.decode
+            and getattr(tokenizer._decode, "__func__", None) is TokenizersBackend._decode)
+
+
+def _init_request(req):
+    req.loopmax_block_probe = _block_probe(req)
+    if not hasattr(req, "loopmax_stats"):
+        req.loopmax_stats = Counter(accepted_tokens=0, proposed_tokens=0, verification_rounds=0)
+
+
+def _remaining(req, prefix, context_limit):
+    """Rows the request may still verify. Its pending anchor is emitted but not yet in the KV cache."""
+    return max(0, min(context_limit - 1,
+                      len(req.origin_input_ids) + req.sampling_params.max_new_tokens - 1) - prefix)
+
+
+def _first_stop(req, tokens):
+    """Tokens of a verified window the request emits: up to its first token-by-token stop."""
+    if len(tokens) < 2:
+        return len(tokens)
+    probe = copy(req)
+    if req.loopmax_block_probe:
+        probe.output_ids = req.output_ids[:]
+        probe.output_ids.extend(tokens)
+        probe.update_finish_state(len(tokens))
+        if not probe.finished():
+            return len(tokens)
+        probe = copy(req)
+    probe.output_ids = req.output_ids[:]
+    for count, token in enumerate(tokens, 1):
+        probe.output_ids.append(token)
+        probe.update_finish_state()
+        if probe.finished():
+            return count
+    return len(tokens)
+
+
+# ---- hooks into SGLang's scheduler, all scoped to LOOPMAX
+
+def prepare_decode(original, batch):
+    if batch.spec_algorithm.name != ALGORITHM:
+        return original(batch)
+    # Every request owns its KV extent until release. The worker grows the extents on demand and
+    # the result processor commits what a window accepted.
+    for req in batch.reqs:
+        req.decode_batch_idx += 1
+
+
+def decode_reservation(original, batch, requests, page_size):
+    """Let SGLang retract a request before the forward if not even one target row per lane fits."""
+    if (batch.spec_algorithm.name != ALGORITHM or not requests
+            or not hasattr(requests[0], "loopmax_context_limit")):
+        return original(batch, requests, page_size)
+    # The spare slots are divided between the lanes at worker entry.
+    return sum(req.kv.kv_committed_len >= req.kv.kv_allocated_len
+               and _remaining(req, req.kv.kv_committed_len, req.loopmax_context_limit) > 0
+               for req in requests)
+
+
+def _account(result, batch):
+    """Cut each request's window at its first stop, on the result SGLang already copied to the host."""
+    stride = result.speculative_output_stride
+    proposals = result.loopmax_proposed
+    if proposals is None:
+        # A round leaves the drafts each lane offered on the device; they came over with the result.
+        proposals = result.cap_lens.tolist()
+    else:
+        result.cap_lens = result.accept_lens.new_tensor(proposals)
+    tokens = result.next_token_ids.tolist()
+    lengths = result.accept_lens.tolist()
+    bonus = []
+    for i, req in enumerate(batch.reqs):
+        if req.finished() or req.is_retracted:
+            bonus.append(1)
+            continue
+        matched = lengths[i] - 1
+        emitted = _first_stop(req, tokens[i * stride:i * stride + lengths[i]])
+        if emitted != lengths[i]:
+            result.accept_lens[i] = emitted
+        # A stop inside the matched prefix emits drafts only. Otherwise the last emitted token
+        # is the target's own.
+        bonus.append(int(emitted > matched))
+        stats = req.loopmax_stats
+        stats.update(result.loopmax_stats[i])
+        stats["proposed_tokens"] += proposals[i]
+        stats["accepted_tokens"] += min(matched, emitted)
+    # SGLang takes one bonus count for the whole batch; resolve_windows reconciles the other rows.
+    result.num_non_draft_tokens_per_req = max(bonus)
+    return bonus
+
+
+def resolve_windows(original, processor, result, batch):
+    if batch.spec_algorithm.name != ALGORITHM:
+        return original(processor, result, batch)
+    bonus = _account(result, batch)
+    tokens = original(processor, result, batch)
+    for i, (req, count) in enumerate(zip(batch.reqs, bonus, strict=True)):
+        if count == result.num_non_draft_tokens_per_req or req.is_retracted or req.finished():
+            continue
+        previous = result.num_correct_drafts_per_req_cpu[i]
+        req.spec_correct_drafts_histogram[previous] -= 1
+        req.update_spec_correct_drafts_histogram(previous + 1)
+        req.spec_num_correct_drafts += 1
+        result.num_correct_drafts_per_req_cpu[i] += 1
+        result.num_correct_drafts += 1
+    return tokens
+
+
+def process_ready_windows(original, processor, batch, result):
+    """Process and stream only the requests whose window was verified in this step."""
+    owners = getattr(result, "loopmax_ready_owners", None)
+    if owners is None:
+        return original(processor, batch, result)
+    # The relay kept next anchors and lengths for the whole batch. The output is in owner order.
+    ready = copy(batch)
+    ready.loopmax_scheduled_batch = batch
+    ready.reqs = [batch.reqs[i] for i in owners]
+    if batch.seq_lens_cpu is not None:
+        ready.seq_lens_cpu = batch.seq_lens_cpu[owners]
+        ready.seq_lens_sum = int(ready.seq_lens_cpu.sum())
+    return original(processor, ready, result)
+
+
+def report_scheduled_decode(original, reporter, can_run_cuda_graph, running_batch=None, num_generated_tokens=0):
+    """Report the scheduled concurrency, including requests that joined after the round ran."""
+    scheduled = getattr(running_batch, "loopmax_scheduled_batch", running_batch)
+    return original(reporter, can_run_cuda_graph, scheduled, num_generated_tokens)
+
+
+def report_acceptance(_, manager, meta_info, recv_obj, i):
+    from sglang.srt.runtime_context import get_spec
+
+    if get_spec().speculative_algorithm != ALGORITHM or "spec_verify_ct" not in meta_info:
+        return
+    proposed = recv_obj.spec_num_cap_tokens[i]
+    meta_info["spec_num_proposed_drafts"] = proposed
+    if proposed:
+        meta_info["spec_accept_rate"] = recv_obj.spec_num_correct_drafts[i] / proposed
+    else:
+        meta_info.pop("spec_accept_rate", None)
+
+
+def finish_request(req, tree_cache, *, checkpoint):
+    stats = getattr(req, "loopmax_stats", None)
+    if stats is None or not req.finished() or req.rid.startswith(HEALTH_CHECK_RID_PREFIX):
+        return
+    logger.info("loopmax_generation_metrics %s",
+                json.dumps(dict(stats, rid=req.rid, output_tokens=len(req.output_ids_through_stop))))
+    del req.loopmax_stats
+
+
+class _Stash:
+    """A decode round computed together with a prefill and not yet handed to the scheduler."""
+
+    round = None
+
+
+def plan_rounds(original, scheduler, *args, **kwargs):
+    """Deliver a stashed round before admitting more prompts; show a prefill the running batch."""
+    if _Stash.round is not None:
+        scheduler.prefill_decode_interval_min_bs = 0
+        scheduler._prefill_decode_interval_remaining = 1
+    plan = original(scheduler, *args, **kwargs)
+    batch = plan.batch_to_run
+    if (batch is not None and batch.forward_mode.is_extend() and batch.spec_algorithm.name == ALGORITHM
+            and plan.running_batch is not None and plan.running_batch is not batch
+            and not plan.running_batch.is_empty()):
+        batch.loopmax_running = plan.running_batch
+    return plan
+
+
+# ---- KV reservations of a round
+
+def _window_budgets(reqs, prefixes, remaining, available):
+    """Share the unused KV between the lanes while covering each lane's first block."""
+    headroom = [req.kv.kv_allocated_len - p for req, p in zip(reqs, prefixes, strict=True)]
+    minimum = [min(n, BLOCK_WIDTH) for n in remaining]
+    extra = available - sum(max(0, n - free) for n, free in zip(minimum, headroom))
+    if extra < 0:
+        # Some requests verify a shorter window until an older request finishes. One target
+        # row can always advance a greedy request.
+        minimum = [min(n, 1) for n in remaining]
+        extra = available - sum(max(0, n - free) for n, free in zip(minimum, headroom))
+        if extra < 0:
+            raise RuntimeError("The LOOPMAX batch does not satisfy SGLang's decode admission")
+    share = extra // len(reqs)
+    return [min(n, max(free, first) + share)
+            for n, free, first in zip(remaining, headroom, minimum, strict=True)]
+
+
+def _reserve_windows(batch, limits, indices, ends, *, round_up=True):
+    """Grow request-owned KV extents as one allocator transaction."""
+    from sglang.srt.mem_cache.allocation import assign_req_to_token_pool_func
+
+    rows, starts, reserved, requests = [], [], [], []
+    for i, end in zip(indices, ends, strict=True):
+        req = batch.reqs[i]
+        start = req.kv.kv_allocated_len
+        if end > limits[i]:
+            raise ValueError("A LOOPMAX window exceeded the request's KV budget")
+        if end <= start:
+            continue
+        # Amortize slot-map updates across rounds without charging idle lanes for their whole
+        # context. `limits` includes the lane's share of the free KV.
+        reserved.append(min(limits[i], ((end + 63) // 64) * 64) if round_up else end)
+        starts.append(start)
+        rows.append(req.kv.req_pool_idx)
+        requests.append(req)
+    if not rows:
+        return
+    allocator = batch.token_to_kv_pool_allocator
+    slots = allocator.alloc(sum(end - start for start, end in zip(starts, reserved)))
+    if slots is None:
+        raise RuntimeError("The KV allocator could not honor a scheduled LOOPMAX reservation")
+    try:
+        offsets = torch.tensor((rows, starts, reserved), dtype=torch.int64, device="cpu",
+                               pin_memory=slots.is_cuda).to(slots.device, non_blocking=True)
+        assign_req_to_token_pool_func(offsets[0], batch.req_to_token_pool.req_to_token,
+                                      offsets[1], offsets[2], slots, len(rows))
+    except Exception:
+        allocator.free(slots)
+        raise
+    for req, end in zip(requests, reserved):
+        req.kv.kv_allocated_len = end
+
+
+def _checkpoint_path(path, revision):
+    if Path(path).is_dir():
+        return str(path)
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(str(path), revision=revision,
+                             allow_patterns=["drafter.safetensors", "metadata.json", "config.json"])
+
+
+class LoopMaxWorker(BaseSpecWorker):
+    def __init__(self, *, target_worker, server_args, gpu_id, nccl_port):
+        super().__init__()
+        self._target_worker = target_worker
+        # The drafter reads the target's KV cache. Its projections and graph buffers are not a
+        # second model worker or a second KV pool.
+        self._draft_worker = None
+        self.target = None
+        self.single_request = (server_args.max_running_requests or 1) == 1
+        self.pending = False  # the next window's first block is already queued on the device
+
+    def init_cuda_graphs(self):
+        from sglang.srt.runtime_context import get_spec
+
+        from .runtime.huginn_drafter import HuginnDrafter
+        from .runtime.ouro_drafter import OuroDrafter
+        from .runtime.packed import PackedRuntime
+        from .runtime.rounds import RoundCache, SoloPrefill, round_depth
+        from .runtime.target import Target
+
+        spec = get_spec()
+        checkpoint = _checkpoint_path(spec.speculative_draft_model_path, spec.speculative_draft_model_revision)
+        runner = self.target_worker.model_runner
+        drafter = {"ouro": OuroDrafter, "huginn_raven": HuginnDrafter}[runner.model.config.model_type]
+        self.target = Target(runner, single_request=self.single_request)
+        try:
+            self.drafter = drafter(self.target, checkpoint)
+        finally:
+            self.target.release_capture_slots()
+        self.packed = PackedRuntime(self.target, self.drafter)
+        self.check = os.environ.get("LOOPMAX_CHECK") == "1"
+        if self.single_request:
+            self.single_block = round_depth() == 1
+            self.prefill = SoloPrefill(self.packed)
+        else:
+            self.rounds = RoundCache(self.packed)
+            self.rounds.prewarm()
+
+    def clear_cache_pool(self):
+        _Stash.round = None
+        if self.target is not None:
+            if self.single_request:
+                self._drop_pending()
+            self.target.reset()
+
+    def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
+        if self.single_request:
+            return self._forward_single(batch, on_publish)
+        return self._forward_rounds(batch, on_publish)
+
+    # ---- one request: the device-driven window
+    def _drop_pending(self):
+        # A queued block may still write the staging buffers and the request's KV slots.
+        self.pending = False
+        self.drafter.block_graphs.wait_prefetch()
+
+    def _bind_request(self, batch, req):
+        self._drop_pending()
+        target = self.target
+        prompt = batch.input_ids.numel()
+        if (prompt != len(req.origin_input_ids) or req.kv.kv_allocated_len != prompt
+                or prompt > target.context_limit):
+            raise ValueError("LOOPMAX requires a complete single-request prefill within the context limit")
+        pool = self.req_to_token_pool
+        row = req.kv.req_pool_idx
+        reserve = target.context_limit - prompt
+        if reserve:
+            suffix = self.token_to_kv_pool_allocator.alloc(reserve)
+            if suffix is None:
+                raise RuntimeError("Insufficient KV capacity for the LOOPMAX verification window")
+            try:
+                pool.write((row, slice(prompt, target.context_limit)), suffix.int())
+            except Exception:
+                self.token_to_kv_pool_allocator.free(suffix)
+                raise
+            req.kv.kv_allocated_len = target.context_limit
+        target.bind_mapping(row, pool.req_to_token[row, :target.context_limit], self.drafter)
+        self.drafter.gate.set_stops(_request_stops(req))
+        _init_request(req)
+
+    @torch.inference_mode()
+    def _forward_single(self, batch, on_publish):
+        req, = batch.reqs
+        target = self.target
+        seq_lens = batch.seq_lens
+        accepted = packet = None
+        stats = Counter()
+        replayed = False
+        if batch.forward_mode.is_extend():
+            self._bind_request(batch, req)
+            anchor = self.prefill.run(batch.input_ids, req.kv.req_pool_idx)
+            if anchor is None:
+                anchor = target.forward(batch.input_ids)[-1].argmax().reshape(1)
+            else:
+                target.cache_length = batch.input_ids.numel()
+            ids = anchor
+        else:
+            # The pending anchor has been emitted. The target's KV ends just before it.
+            prefix = int(batch.seq_lens_cpu[0])
+            target.cache_length = prefix
+            anchor = batch.spec_info.bonus_tokens.reshape(1).long()
+            remaining = _remaining(req, prefix, target.context_limit)
+            pending, self.pending = self.pending, False
+            if remaining <= 1 or prefix + BLOCK_WIDTH > target.context_limit:
+                if pending:
+                    self._drop_pending()
+                ids = anchor
+                accepted = torch.ones_like(seq_lens)
+                if remaining:
+                    # The last row of the budget or of the context: one autoregressive step.
+                    ids = anchor = target.verify_ids(anchor).clone()
+                    seq_lens = seq_lens + accepted
+                    stats["ar_tail_rounds"] = 1
+            else:
+                budget = min(remaining, BLOCK_WIDTH) if self.single_block else remaining
+                width, blocks = self.drafter.window.propose(anchor, budget, pending)
+                candidates, predictions = target.stages.finish(width)
+                replayed = target.stages.replayed
+                ids = predictions.clone()
+                matched = (candidates == ids[:-1]).long().cumprod(0).sum().reshape(1)
+                anchor = ids.gather(0, matched)
+                accepted = matched + 1
+                seq_lens = seq_lens + accepted
+                packet = torch.cat((matched, ids))
+                stats.update(verification_rounds=1, verify_rows=width, blocks=blocks)
+        if on_publish is not None:
+            on_publish(seq_lens)
+        if packet is not None:
+            self.pending = self.drafter.block_graphs.prefetch(packet, prefix, width, remaining)
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=ids, next_draft_input=WindowInput(anchor),
+            accept_lens=accepted, new_seq_lens=seq_lens, can_run_cuda_graph=replayed,
+            speculative_num_draft_tokens=ids.numel(), speculative_output_stride=ids.numel(),
+        )
+        result.loopmax_stats = [stats]
+        result.loopmax_proposed = [ids.numel() - 1]
+        return result
+
+    # ---- several requests: one round per scheduler step
+    def _budget(self, batch, prefixes):
+        """Rows each lane may verify this step, and the function that reserves their KV."""
+        context = self.target.context_limit
+        remaining = [_remaining(req, prefix, context) for req, prefix in zip(batch.reqs, prefixes, strict=True)]
+        remaining = _window_budgets(batch.reqs, prefixes, remaining, self.token_to_kv_pool_allocator.available_size())
+        # A round binds whole blocks, so a lane with a short budget gets scratch rows of its own.
+        limits = [min(context, p + max(n, BLOCK_WIDTH)) for p, n in zip(prefixes, remaining, strict=True)]
+        return remaining, partial(_reserve_windows, batch, limits)
+
+    def _prefill(self, batch):
+        """First tokens of the prompts in `batch`, inside a round of the running requests if possible."""
+        context = self.target.context_limit
+        for req, rows, prefix in zip(batch.reqs, batch.extend_lens, batch.prefix_lens, strict=True):
+            # A retracted request prefills its prompt and the tokens it had emitted once more.
+            if prefix or rows != req.kv.kv_allocated_len or rows > context:
+                raise ValueError("LOOPMAX needs a complete local prefill with request-owned KV")
+            req.loopmax_stops = _request_stops(req)
+            req.loopmax_context_limit = context
+            _init_request(req)
+        tokens = self._fuse_prefill(batch)
+        if tokens is None:
+            tokens = self.rounds.prefill(batch)
+        if tokens is None:
+            return self.packed.prefill(batch)
+        if self.check:
+            # Development check: the eager prefill rewrites the same prompt KV.
+            reference = self.packed.prefill(batch)
+            logger.info("loopmax_prefill_check %d/%d first tokens match",
+                        int((reference == tokens).sum()), reference.numel())
+        return tokens
+
+    def _fuse_prefill(self, batch):
+        """Run the waiting prompts inside one decode round of the running requests."""
+        running = getattr(batch, "loopmax_running", None)
+        if running is None or _Stash.round is not None:
+            return None
+        del batch.loopmax_running
+        reqs = running.reqs
+        if not reqs or any(not hasattr(req, "loopmax_stops") or req.finished() for req in reqs):
+            return None
+        cpu = running.seq_lens_cpu
+        prefixes = (cpu if cpu is not None else running.seq_lens).tolist()
+        if len(prefixes) != len(reqs) or running.spec_info is None:
+            return None
+        try:
+            remaining, reserve = self._budget(running, prefixes)
+        except RuntimeError:
+            return None
+        out = self.rounds.run(running, prefixes, remaining, [req.loopmax_stops for req in reqs], reserve,
+                              prompt=batch)
+        if out is None:
+            return None
+        result, first_tokens = out
+        _Stash.round = list(reqs), result
+        return first_tokens
+
+    def _deliver_round(self, batch):
+        """Hand the scheduler the round that ran with the previous prefill."""
+        stash, _Stash.round = _Stash.round, None
+        if stash is None:
+            return None
+        reqs, (ids, accepted, anchors, seq_lens, proposals, stats) = stash
+        count = len(reqs)
+        if len(batch.reqs) < count or any(a is not b for a, b in zip(batch.reqs, reqs)):
+            # A request left between the two steps. Recomputing overwrites its tentative KV.
+            return None
+        if len(batch.reqs) == count:
+            return ids, accepted, anchors, seq_lens, proposals, stats, None
+        # The requests that just prefilled keep their first token as their anchor.
+        anchors = torch.cat((anchors, batch.spec_info.bonus_tokens.reshape(-1)[count:].to(anchors.dtype)))
+        seq_lens = torch.cat((seq_lens, batch.seq_lens[count:]))
+        return ids, accepted, anchors, seq_lens, proposals, stats, list(range(count))
+
+    def _decode(self, batch):
+        prefixes = batch.seq_lens_cpu.tolist()
+        remaining, reserve = self._budget(batch, prefixes)
+        out = self.rounds.run(batch, prefixes, remaining, [req.loopmax_stops for req in batch.reqs], reserve)
+        if out is None:
+            out = self.packed.decode(batch, prefixes, remaining, reserve)
+        return (*out, None)
+
+    @torch.inference_mode()
+    def _forward_rounds(self, batch, on_publish):
+        seq_lens = batch.seq_lens
+        accepted = proposals = stats = owners = None
+        if batch.forward_mode.is_extend():
+            ids = anchors = self._prefill(batch)
+            stride = 1
+        else:
+            ids, accepted, anchors, seq_lens, proposals, stats, owners = (
+                self._deliver_round(batch) or self._decode(batch))
+            stride = ids.shape[1]
+            ids = ids.flatten()
+        if on_publish is not None:
+            on_publish(seq_lens)
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=ids, next_draft_input=WindowInput(anchors),
+            accept_lens=accepted, new_seq_lens=seq_lens, can_run_cuda_graph=False,
+            speculative_num_draft_tokens=stride, speculative_output_stride=stride,
+        )
+        if stats is not None:
+            result.loopmax_stats = stats
+            result.loopmax_proposed = None if torch.is_tensor(proposals) else proposals
+            if torch.is_tensor(proposals):
+                result.cap_lens = proposals
+            if owners is not None:
+                result.loopmax_ready_owners = owners
+        return result

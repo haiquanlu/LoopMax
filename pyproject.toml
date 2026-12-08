@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopmax"
+version = "0.1.0"
+description = "LoopMax: Aggressive Speculative Decoding for Looped Transformers"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "sglang==0.5.23",
+    # The versions SGLang 0.5.23 pins: training, Transformers inference and serving share one environment.
+    "torch==2.14.1",
+    "transformers==5.19.0",
+    "numpy>=1.24",
+    "jinja2>=3.1",
+    "triton>=3.7,<4; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "huggingface-hub>=1,<2",
+    "datasets>=3,<6",
+    "safetensors>=0.6,<1",
+    "pyyaml>=6,<7",
+]
+
+[project.scripts]
+loopmax-regenerate = "loopmax.training.regenerate:main"
+loopmax-prepare = "loopmax.training.data:main"
+loopmax-train = "loopmax.training.cli:main"
+loopmax-export = "loopmax.checkpoints:main"
+loopmax-generate = "loopmax.inference.cli:main"
+loopmax-benchmark = "loopmax.evaluation.benchmark:main"
+
+[project.entry-points."sglang.srt.plugins"]
+loopmax = "loopmax.sglang:register"
+
+[tool.setuptools.packages.find]
+include = ["loopmax", "loopmax.*"]
+
+[tool.setuptools.package-data]
+"loopmax.evaluation" = ["fewshot.json"]
+"loopmax.sglang.runtime" = ["*.cu"]
+
+[tool.setuptools.data-files]
+"share/loopmax/configs" = ["configs/*.yaml"]

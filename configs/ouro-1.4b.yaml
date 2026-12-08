@@ -1,0 +1,24 @@
+# Target and drafter
+target_model: ByteDance/Ouro-1.4B
+draft_loops: 1
+
+# Draft blocks and distillation objective
+block_size: 16
+max_seq_length: 4096
+num_anchors: 512
+ce_loss_weight: 0.1
+target_l1_weight: 0.9
+loss_decay_gamma: 7.0
+
+# AdamW with linear warmup and cosine decay
+learning_rate: 0.0001
+warmup_ratio: 0.03
+weight_decay: 0.01
+grad_clip: 1.0
+num_train_epochs: 1
+
+# Per-process batch size and distributed training
+micro_batch_size: 1
+gradient_accumulation_steps: 8
+sharding_strategy: NO_SHARD
+attention_backend: flex
