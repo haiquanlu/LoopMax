@@ -9,7 +9,9 @@
 
 <p align="center"><strong>LoopMax is a speculative decoding framework for looped transformers, achieving aggressive lossless acceleration.</strong></p>
 
-https://github.com/user-attachments/assets/484790a9-f6f9-412c-9021-1428b8ee64b7
+
+https://github.com/user-attachments/assets/675d35be-ec94-45eb-a4c9-e42acc5a4e13
+
 
 > **LoopMax: Aggressive Speculative Decoding for Looped Transformers** \
 > [Haiquan Lu](https://github.com/haiquanlu), [Zigeng Chen](https://czg1225.github.io/chenzigeng99/), [Xinchao Wang](https://sites.google.com/site/sitexinchaowang/) \
