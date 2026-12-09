@@ -1,10 +1,15 @@
-<h1 align="center">LoopMax: Aggressive Speculative Decoding for Looped Transformers</h1>
+<h1 align="center">LoopMax</h1>
+
+<h3 align="center">
+Aggressive Speculative Decoding for Looped Transformers
+</h3>
 
 <p align="center">
   <a href="https://arxiv.org/abs/2612.11533"><img src="https://img.shields.io/badge/arXiv-2612.11533-b31b1b.svg" alt="arXiv"></a>
   <a href="https://haiquanlu.github.io/LoopMax/"><img src="https://img.shields.io/badge/Project-Page-4285F4.svg" alt="Project page"></a>
   <a href="https://huggingface.co/collections/haiquanlu/loopmax"><img src="https://img.shields.io/badge/🤗%20HuggingFace-LoopMax-yellow.svg" alt="HuggingFace"></a>
   <a href="#-citation"><img src="https://img.shields.io/badge/Cite-BibTeX-555555.svg" alt="BibTeX"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green.svg" alt="License"></a>
 </p>
 
 <p align="center"><strong>LoopMax is a speculative decoding framework for looped transformers, achieving aggressive lossless acceleration.</strong></p>
