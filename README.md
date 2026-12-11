@@ -162,7 +162,7 @@ On the same benchmarks DFlash averages 4.53×, 4.57× and 6.92×, and LoopSpec 3
 
 LoopMax builds on the looped transformers [Ouro](https://huggingface.co/ByteDance/Ouro-2.6B) and
 [Huginn](https://huggingface.co/tomg-group-umd/huginn-0125), and on [SGLang](https://github.com/sgl-project/sglang) for serving. We compare against [LoopSpec](https://github.com/kaist-flexml-lab/loopspec) and [DFlash](https://github.com/z-lab/dflash), follow the training setup of [SpecForge](https://github.com/sgl-project/SpecForge), train on
-[Open-PerfectBlend](https://huggingface.co/datasets/mlabonne/open-perfectblend).
+[Open-PerfectBlend](https://huggingface.co/datasets/mlabonne/open-perfectblend). We sincerely thank Huawei for their support to the research and development of this work.
 
 ## Citation
 
